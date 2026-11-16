@@ -1,18 +1,57 @@
-import { DarkTheme, DefaultTheme, ThemeProvider } from 'expo-router';
-import * as SplashScreen from 'expo-splash-screen';
-import { useColorScheme } from 'react-native';
+import { Stack } from "expo-router";
+import { StatusBar } from "expo-status-bar";
+import { ActivityIndicator, StyleSheet, View } from "react-native";
+import { AuthProvider, useAuth } from "../context/AuthContext";
 
-import { AnimatedSplashOverlay } from '@/components/animated-icon';
-import AppTabs from '@/components/app-tabs';
+function Navegacion() {
+  const { usuario, cargando } = useAuth();
 
-SplashScreen.preventAutoHideAsync();
+  if (cargando) {
+    return (
+      <View style={styles.loading}>
+        <ActivityIndicator size="large" color="#A855F7" />
+      </View>
+    );
+  }
 
-export default function TabLayout() {
-  const colorScheme = useColorScheme();
   return (
-    <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
-      <AnimatedSplashOverlay />
-      <AppTabs />
-    </ThemeProvider>
+    <Stack
+      screenOptions={{
+        headerShown: false,
+        contentStyle: {
+          backgroundColor: "#0B0B12",
+        },
+      }}
+    >
+      <Stack.Protected guard={!usuario}>
+        <Stack.Screen name="login" />
+        <Stack.Screen name="registro-usuario" />
+      </Stack.Protected>
+
+      <Stack.Protected guard={!!usuario}>
+        <Stack.Screen name="index" />
+        <Stack.Screen name="registrar" />
+        <Stack.Screen name="cardio" />
+        <Stack.Screen name="progreso" />
+      </Stack.Protected>
+    </Stack>
   );
 }
+
+export default function RootLayout() {
+  return (
+    <AuthProvider>
+      <StatusBar style="light" />
+      <Navegacion />
+    </AuthProvider>
+  );
+}
+
+const styles = StyleSheet.create({
+  loading: {
+    flex: 1,
+    backgroundColor: "#0B0B12",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+});

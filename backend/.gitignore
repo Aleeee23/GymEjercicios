@@ -1,0 +1,30 @@
+node_modules/
+.env
+gym.db
+gym.db-shm
+gym.db-wal
+*.log
+
+# Dependencias
+node_modules/
+backend/node_modules/
+
+# Variables privadas
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+
+# Base de datos local
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# Archivos temporales
+.expo/
+dist/
+web-build/
