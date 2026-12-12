@@ -15,33 +15,42 @@ function Navegacion() {
   }
 
   return (
-    <Stack
-      screenOptions={{
-        headerShown: false,
-        contentStyle: {
-          backgroundColor: "#0B0B12",
-        },
-      }}
-    >
-      <Stack.Protected guard={!usuario}>
-        <Stack.Screen name="login" />
-        <Stack.Screen name="registro-usuario" />
-      </Stack.Protected>
+    <>
+      <StatusBar style="light" />
 
-      <Stack.Protected guard={!!usuario}>
-        <Stack.Screen name="index" />
-        <Stack.Screen name="registrar" />
-        <Stack.Screen name="cardio" />
-        <Stack.Screen name="progreso" />
-      </Stack.Protected>
-    </Stack>
+      <Stack
+        screenOptions={{
+          headerShown: false,
+          contentStyle: {
+            backgroundColor: "#0B0B12",
+          },
+        }}
+      >
+        <Stack.Protected guard={!usuario}>
+          <Stack.Screen name="login" />
+          <Stack.Screen name="registro-usuario" />
+        </Stack.Protected>
+
+        <Stack.Protected guard={!!usuario}>
+          <Stack.Screen name="index" />
+          <Stack.Screen name="registrar" />
+          <Stack.Screen name="cardio" />
+          <Stack.Screen name="progreso" />
+          <Stack.Screen name="calendario" />
+          <Stack.Screen name="perfil" />
+          <Stack.Screen name="graficas" />
+          <Stack.Screen name="descanso" />
+          <Stack.Screen name="foto-perfil" />
+          <Stack.Screen name="records" />
+        </Stack.Protected>
+      </Stack>
+    </>
   );
 }
 
 export default function RootLayout() {
   return (
     <AuthProvider>
-      <StatusBar style="light" />
       <Navegacion />
     </AuthProvider>
   );

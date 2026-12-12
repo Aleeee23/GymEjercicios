@@ -1,9 +1,10 @@
 import { Ionicons } from "@expo/vector-icons";
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import { router } from "expo-router";
+import * as Location from "expo-location";
+import { router, useFocusEffect } from "expo-router";
 import { Accelerometer } from "expo-sensors";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ActivityIndicator,
   Alert,
   Platform,
   ScrollView,
@@ -12,385 +13,752 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import { useAuth } from "../context/AuthContext";
+import {
+  SesionCardio,
+  eliminarSesionCardio,
+  obtenerSesionesCardio,
+  registrarSesionCardio,
+} from "../services/api";
 
 type Estado = "detenido" | "activo" | "pausado";
 
-type SesionCardio = {
-  id: string;
-  fecha: string;
-  pasos: number;
-  duracionSegundos: number;
-};
+function calcularDistancia(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number,
+) {
+  const radianes = (valor: number) => (valor * Math.PI) / 180;
 
-const STORAGE_KEY = "@gym_cardio_sesiones";
+  const diferenciaLat = radianes(lat2 - lat1);
+  const diferenciaLon = radianes(lon2 - lon1);
+
+  const a =
+    Math.sin(diferenciaLat / 2) ** 2 +
+    Math.cos(radianes(lat1)) *
+      Math.cos(radianes(lat2)) *
+      Math.sin(diferenciaLon / 2) ** 2;
+
+  const c = 2 * Math.asin(Math.sqrt(Math.min(1, a)));
+
+  return 6371000 * c;
+}
+
+function formatearTiempo(segundos: number) {
+  const horas = Math.floor(segundos / 3600);
+  const minutos = Math.floor((segundos % 3600) / 60);
+  const restantes = segundos % 60;
+
+  return [horas, minutos, restantes]
+    .map((valor) => String(valor).padStart(2, "0"))
+    .join(":");
+}
 
 export default function CardioScreen() {
+  const { token } = useAuth();
+
   const [estado, setEstado] = useState<Estado>("detenido");
   const [pasos, setPasos] = useState(0);
   const [segundos, setSegundos] = useState(0);
-  const [sensorDisponible, setSensorDisponible] = useState(false);
-  const [verificando, setVerificando] = useState(true);
+  const [distancia, setDistancia] = useState(0);
+  const [gps, setGps] = useState("Desactivado");
+  const [error, setError] = useState("");
+  const [iniciando, setIniciando] = useState(false);
   const [guardando, setGuardando] = useState(false);
+  const [cargando, setCargando] = useState(true);
+  const [eliminando, setEliminando] = useState<string | null>(null);
+  const [sesiones, setSesiones] = useState<SesionCardio[]>([]);
 
-  const estadoRef = useRef<Estado>("detenido");
   const pasosRef = useRef(0);
-  const segundosRef = useRef(0);
+  const distanciaRef = useRef(0);
+  const tiempoAcumulado = useRef(0);
+  const inicioTramo = useRef(0);
   const ultimoPaso = useRef(0);
   const magnitudAnterior = useRef(1);
-  const movimientoAnterior = useRef(0);
-  const filtro = useRef(0);
+  const operacion = useRef(false);
 
-  const cambiarEstado = (nuevo: Estado) => {
-    estadoRef.current = nuevo;
-    setEstado(nuevo);
-  };
+  const ultimaUbicacion = useRef<Location.LocationObject | null>(null);
 
-  useEffect(() => {
-    let montado = true;
-
-    const verificar = async () => {
-      try {
-        const disponible =
-          Platform.OS !== "web" && (await Accelerometer.isAvailableAsync());
-
-        if (montado) {
-          setSensorDisponible(disponible);
-        }
-      } catch {
-        if (montado) {
-          setSensorDisponible(false);
-        }
-      } finally {
-        if (montado) {
-          setVerificando(false);
-        }
-      }
-    };
-
-    verificar();
-
-    return () => {
-      montado = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (estado !== "activo" || !sensorDisponible) {
-      return;
-    }
-
-    const intervalo = setInterval(() => {
-      segundosRef.current += 1;
-      setSegundos(segundosRef.current);
-    }, 1000);
-
-    return () => clearInterval(intervalo);
-  }, [estado, sensorDisponible]);
-
-  useEffect(() => {
-    if (estado !== "activo" || !sensorDisponible) {
-      return;
-    }
-
-    Accelerometer.setUpdateInterval(80);
-
-    const suscripcion = Accelerometer.addListener(({ x, y, z }) => {
-      if (estadoRef.current !== "activo") {
-        return;
-      }
-
-      const magnitud = Math.sqrt(x * x + y * y + z * z);
-
-      filtro.current = filtro.current * 0.8 + magnitud * 0.2;
-
-      const movimiento = magnitud - filtro.current;
-
-      const ahora = Date.now();
-
-      const esPico =
-        movimientoAnterior.current > 0.12 &&
-        movimiento < movimientoAnterior.current &&
-        movimientoAnterior.current > 0.18;
-
-      const tiempoDesdeUltimoPaso = ahora - ultimoPaso.current;
-
-      if (
-        esPico &&
-        tiempoDesdeUltimoPaso >= 300 &&
-        tiempoDesdeUltimoPaso <= 2500
-      ) {
-        pasosRef.current += 1;
-        setPasos(pasosRef.current);
-        ultimoPaso.current = ahora;
-      } else if (
-        esPico &&
-        (ultimoPaso.current === 0 || tiempoDesdeUltimoPaso > 2500)
-      ) {
-        ultimoPaso.current = ahora;
-      }
-
-      magnitudAnterior.current = magnitud;
-      movimientoAnterior.current = movimiento;
-    });
-
-    return () => {
-      suscripcion.remove();
-    };
-  }, [estado, sensorDisponible]);
-
-  const iniciar = () => {
-    if (!sensorDisponible) {
-      return;
-    }
-
-    pasosRef.current = 0;
-    segundosRef.current = 0;
-    ultimoPaso.current = 0;
-    magnitudAnterior.current = 1;
-    movimientoAnterior.current = 0;
-    filtro.current = 1;
-
-    setPasos(0);
-    setSegundos(0);
-    cambiarEstado("activo");
-  };
-
-  const pausar = () => {
-    cambiarEstado("pausado");
-  };
-
-  const continuar = () => {
-    ultimoPaso.current = 0;
-    movimientoAnterior.current = 0;
-    cambiarEstado("activo");
-  };
-
-  const finalizar = async () => {
-    if (guardando) {
-      return;
-    }
-
-    cambiarEstado("pausado");
+  const cargarHistorial = useCallback(async () => {
+    setCargando(true);
+    setError("");
 
     try {
-      setGuardando(true);
-
-      const datos = await AsyncStorage.getItem(STORAGE_KEY);
-
-      const sesiones: SesionCardio[] = datos ? JSON.parse(datos) : [];
-
-      if (!Array.isArray(sesiones)) {
-        throw new Error("Historial inválido");
+      if (!token) {
+        throw new Error("No hay una sesión activa.");
       }
 
-      const nuevaSesion: SesionCardio = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-        fecha: new Date().toISOString(),
-        pasos: pasosRef.current,
-        duracionSegundos: segundosRef.current,
-      };
+      const respuesta = await obtenerSesionesCardio(token);
 
-      await AsyncStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify([...sesiones, nuevaSesion]),
+      setSesiones(respuesta.sesiones);
+    } catch (error) {
+      setError(
+        error instanceof Error
+          ? error.message
+          : "No se pudo cargar el historial.",
       );
+    } finally {
+      setCargando(false);
+    }
+  }, [token]);
 
-      cambiarEstado("detenido");
+  useFocusEffect(
+    useCallback(() => {
+      void cargarHistorial();
+    }, [cargarHistorial]),
+  );
 
-      if (Platform.OS === "web") {
-        window.alert("Sesión guardada correctamente");
-      } else {
-        Alert.alert(
-          "Sesión guardada",
-          "Tu actividad de cardio se guardó correctamente.",
+  function obtenerSegundos() {
+    const tiempoActivo =
+      inicioTramo.current > 0 ? Date.now() - inicioTramo.current : 0;
+
+    return Math.floor((tiempoAcumulado.current + tiempoActivo) / 1000);
+  }
+
+  useEffect(() => {
+    if (estado !== "activo") return;
+
+    const intervalo = setInterval(() => {
+      setSegundos(obtenerSegundos());
+    }, 250);
+
+    return () => clearInterval(intervalo);
+  }, [estado]);
+
+  useEffect(() => {
+    if (estado !== "activo") return;
+
+    let cancelado = false;
+
+    let suscripcionGPS: Location.LocationSubscription | null = null;
+
+    let suscripcionSensor: ReturnType<typeof Accelerometer.addListener> | null =
+      null;
+
+    ultimaUbicacion.current = null;
+    magnitudAnterior.current = 1;
+    ultimoPaso.current = 0;
+
+    async function activarSensores() {
+      try {
+        const disponible = await Accelerometer.isAvailableAsync();
+
+        if (cancelado) return;
+
+        if (disponible) {
+          Accelerometer.setUpdateInterval(100);
+
+          suscripcionSensor = Accelerometer.addListener(({ x, y, z }) => {
+            if (cancelado) return;
+
+            const magnitud = Math.sqrt(x * x + y * y + z * z);
+
+            const ahora = Date.now();
+
+            if (
+              magnitud > 1.25 &&
+              magnitudAnterior.current <= 1.25 &&
+              ahora - ultimoPaso.current > 350
+            ) {
+              ultimoPaso.current = ahora;
+
+              pasosRef.current += 1;
+
+              setPasos(pasosRef.current);
+            }
+
+            magnitudAnterior.current = magnitud;
+          });
+        }
+      } catch {
+        if (!cancelado) {
+          setError("El contador de pasos no está disponible.");
+        }
+      }
+    }
+
+    async function activarGPS() {
+      try {
+        const permiso = await Location.getForegroundPermissionsAsync();
+
+        if (cancelado) return;
+
+        if (!permiso.granted) {
+          setGps("Sin permiso");
+          return;
+        }
+
+        const servicios = await Location.hasServicesEnabledAsync();
+
+        if (cancelado) return;
+
+        if (!servicios) {
+          setGps("Ubicación desactivada");
+          return;
+        }
+
+        setGps("Buscando ubicación");
+
+        const suscripcion = await Location.watchPositionAsync(
+          {
+            accuracy: Location.Accuracy.High,
+            timeInterval: 2000,
+            distanceInterval: 3,
+          },
+          (ubicacion) => {
+            if (cancelado) return;
+
+            const precision = ubicacion.coords.accuracy;
+
+            if (precision == null || precision > 20) {
+              setGps("Buscando precisión");
+              return;
+            }
+
+            setGps("Activo");
+
+            const anterior = ultimaUbicacion.current;
+
+            if (!anterior) {
+              ultimaUbicacion.current = ubicacion;
+              return;
+            }
+
+            const metros = calcularDistancia(
+              anterior.coords.latitude,
+              anterior.coords.longitude,
+              ubicacion.coords.latitude,
+              ubicacion.coords.longitude,
+            );
+
+            const tiempo = (ubicacion.timestamp - anterior.timestamp) / 1000;
+
+            if (tiempo <= 0) return;
+
+            if (metros / tiempo > 12) {
+              ultimaUbicacion.current = ubicacion;
+              return;
+            }
+
+            if (metros >= 5) {
+              distanciaRef.current += metros;
+
+              setDistancia(distanciaRef.current);
+
+              ultimaUbicacion.current = ubicacion;
+            }
+          },
         );
+
+        if (cancelado) {
+          suscripcion.remove();
+        } else {
+          suscripcionGPS = suscripcion;
+        }
+      } catch {
+        if (!cancelado) {
+          setGps("No disponible");
+        }
       }
+    }
+
+    void activarSensores();
+    void activarGPS();
+
+    return () => {
+      cancelado = true;
+
+      suscripcionGPS?.remove();
+      suscripcionSensor?.remove();
+
+      ultimaUbicacion.current = null;
+    };
+  }, [estado]);
+
+  function mostrarMensaje(mensaje: string) {
+    if (Platform.OS === "web") {
+      window.alert(mensaje);
+    } else {
+      Alert.alert("Gym Ejercicios", mensaje);
+    }
+  }
+
+  async function iniciarSesionCardio() {
+    if (operacion.current) return;
+
+    operacion.current = true;
+
+    setIniciando(true);
+    setError("");
+
+    try {
+      const permiso = await Location.requestForegroundPermissionsAsync();
+
+      setGps(permiso.granted ? "Buscando ubicación" : "Sin permiso");
     } catch {
-      if (Platform.OS === "web") {
-        window.alert("No se pudo guardar la sesión");
-      } else {
-        Alert.alert("Error", "No se pudo guardar la sesión.");
-      }
+      setGps("No disponible");
+    } finally {
+      pasosRef.current = 0;
+      distanciaRef.current = 0;
+      tiempoAcumulado.current = 0;
+      inicioTramo.current = Date.now();
+
+      setPasos(0);
+      setSegundos(0);
+      setDistancia(0);
+      setEstado("activo");
+      setIniciando(false);
+
+      operacion.current = false;
+    }
+  }
+
+  function pausarSesion() {
+    if (inicioTramo.current > 0) {
+      tiempoAcumulado.current += Date.now() - inicioTramo.current;
+    }
+
+    inicioTramo.current = 0;
+
+    setSegundos(obtenerSegundos());
+    setEstado("pausado");
+    setGps("En pausa");
+  }
+
+  function continuarSesion() {
+    if (operacion.current) return;
+
+    inicioTramo.current = Date.now();
+
+    ultimaUbicacion.current = null;
+
+    setEstado("activo");
+    setGps("Buscando ubicación");
+  }
+
+  async function finalizarSesion() {
+    if (operacion.current) return;
+
+    if (estado === "activo") {
+      pausarSesion();
+    }
+
+    const duracion = obtenerSegundos();
+
+    if (duracion < 1) {
+      setError("La sesión debe durar al menos un segundo.");
+      return;
+    }
+
+    if (!token) {
+      setError("No hay una sesión activa.");
+      return;
+    }
+
+    operacion.current = true;
+
+    setGuardando(true);
+    setError("");
+
+    try {
+      const respuesta = await registrarSesionCardio(token, {
+        pasos: pasosRef.current,
+        duracion_segundos: duracion,
+        distancia_metros: Math.round(distanciaRef.current * 100) / 100,
+      });
+
+      setSesiones((actuales) => [respuesta.sesion, ...actuales]);
+
+      setEstado("detenido");
+      setGps("Desactivado");
+
+      pasosRef.current = 0;
+      distanciaRef.current = 0;
+      tiempoAcumulado.current = 0;
+      inicioTramo.current = 0;
+
+      setPasos(0);
+      setSegundos(0);
+      setDistancia(0);
+
+      mostrarMensaje("Sesión de cardio guardada correctamente.");
+    } catch (error) {
+      setError(
+        error instanceof Error
+          ? error.message
+          : "No se pudo guardar la sesión.",
+      );
     } finally {
       setGuardando(false);
+
+      operacion.current = false;
     }
-  };
+  }
 
-  const formatoTiempo = (total: number) => {
-    const horas = Math.floor(total / 3600);
-    const minutos = Math.floor((total % 3600) / 60);
-    const seg = total % 60;
+  async function borrarSesion(id: string) {
+    if (!token || eliminando) return;
 
-    return [horas, minutos, seg]
-      .map((n) => String(n).padStart(2, "0"))
-      .join(":");
-  };
+    setEliminando(id);
+    setError("");
+
+    try {
+      await eliminarSesionCardio(token, id);
+
+      setSesiones((actuales) => actuales.filter((sesion) => sesion.id !== id));
+    } catch (error) {
+      setError(
+        error instanceof Error
+          ? error.message
+          : "No se pudo eliminar la sesión.",
+      );
+    } finally {
+      setEliminando(null);
+    }
+  }
+
+  function confirmarEliminar(id: string) {
+    if (Platform.OS === "web") {
+      if (window.confirm("¿Deseas eliminar esta sesión?")) {
+        void borrarSesion(id);
+      }
+    } else {
+      Alert.alert("Eliminar sesión", "¿Deseas eliminar esta sesión?", [
+        {
+          text: "Cancelar",
+          style: "cancel",
+        },
+        {
+          text: "Eliminar",
+          style: "destructive",
+          onPress: () => void borrarSesion(id),
+        },
+      ]);
+    }
+  }
+
+  function volver() {
+    if (guardando || iniciando) return;
+
+    if (estado === "detenido") {
+      router.back();
+      return;
+    }
+
+    if (Platform.OS === "web") {
+      if (
+        window.confirm("La sesión actual no se ha guardado. ¿Deseas salir?")
+      ) {
+        router.back();
+      }
+    } else {
+      Alert.alert(
+        "Sesión sin guardar",
+        "¿Deseas salir sin guardar el entrenamiento?",
+        [
+          {
+            text: "Cancelar",
+            style: "cancel",
+          },
+          {
+            text: "Salir",
+            style: "destructive",
+            onPress: () => router.back(),
+          },
+        ],
+      );
+    }
+  }
+
+  const velocidad = segundos > 0 ? (distancia / segundos) * 3.6 : 0;
+
+  const distanciaTotal = sesiones.reduce(
+    (total, sesion) => total + sesion.distancia_metros,
+    0,
+  );
+
+  const pasosTotales = sesiones.reduce(
+    (total, sesion) => total + sesion.pasos,
+    0,
+  );
+
+  const tiempoTotal = sesiones.reduce(
+    (total, sesion) => total + sesion.duracion_segundos,
+    0,
+  );
 
   return (
-    <View style={styles.container}>
-      <ScrollView
-        contentContainerStyle={styles.content}
-        showsVerticalScrollIndicator={false}
+    <ScrollView
+      style={styles.container}
+      contentContainerStyle={styles.content}
+      showsVerticalScrollIndicator={false}
+    >
+      <TouchableOpacity
+        style={styles.back}
+        onPress={volver}
+        disabled={guardando || iniciando}
       >
-        <TouchableOpacity
-          style={styles.back}
-          onPress={() => router.replace("/")}
-        >
-          <Ionicons name="arrow-back" size={24} color="#FFFFFF" />
-          <Text style={styles.backText}>Inicio</Text>
-        </TouchableOpacity>
+        <Ionicons name="arrow-back" size={24} color="#FFFFFF" />
 
-        <View style={styles.header}>
-          <Ionicons name="walk" size={48} color="#A855F7" />
+        <Text style={styles.backText}>Volver</Text>
+      </TouchableOpacity>
 
-          <Text style={styles.title}>Cardio y pasos</Text>
+      <View style={styles.header}>
+        <Ionicons name="fitness" size={48} color="#A855F7" />
 
-          <Text style={styles.subtitle}>
-            Registra tu actividad física con el acelerómetro
-          </Text>
-        </View>
+        <Text style={styles.title}>Cardio y distancia</Text>
 
-        <View style={styles.counterCard}>
-          <View style={styles.circle}>
-            <Ionicons name="footsteps" size={42} color="#A855F7" />
+        <Text style={styles.subtitle}>Registra tu actividad física</Text>
+      </View>
 
-            <Text style={styles.steps}>{pasos.toLocaleString("es-MX")}</Text>
+      <View style={styles.timerCard}>
+        <Ionicons name="timer-outline" size={32} color="#A855F7" />
 
-            <Text style={styles.stepsLabel}>Pasos estimados</Text>
-          </View>
+        <Text style={styles.timer}>{formatearTiempo(segundos)}</Text>
 
-          <Text style={styles.counterNote}>
-            Conteo experimental basado en movimiento
-          </Text>
-        </View>
+        <Text style={styles.timerLabel}>Tiempo de entrenamiento</Text>
 
-        <View style={styles.statsRow}>
-          <View style={styles.statCard}>
-            <Ionicons name="time-outline" size={27} color="#A855F7" />
-
-            <Text style={styles.statValue}>{formatoTiempo(segundos)}</Text>
-
-            <Text style={styles.statLabel}>Duración</Text>
-          </View>
-
-          <View style={styles.statCard}>
-            <Ionicons name="pulse" size={27} color="#A855F7" />
-
-            <Text style={styles.statValue}>
-              {estado === "activo"
-                ? "Activo"
-                : estado === "pausado"
-                  ? "Pausado"
-                  : "Detenido"}
-            </Text>
-
-            <Text style={styles.statLabel}>Estado</Text>
-          </View>
-        </View>
-
-        <View style={styles.sensorCard}>
-          <Ionicons
-            name={sensorDisponible ? "checkmark-circle" : "information-circle"}
-            size={26}
-            color={sensorDisponible ? "#4ADE80" : "#FBBF24"}
+        <View style={styles.statusRow}>
+          <View
+            style={[
+              styles.statusDot,
+              {
+                backgroundColor:
+                  estado === "activo"
+                    ? "#4ADE80"
+                    : estado === "pausado"
+                      ? "#FBBF24"
+                      : "#A1A1AA",
+              },
+            ]}
           />
 
-          <View style={styles.sensorText}>
-            <Text style={styles.sensorTitle}>
-              {verificando
-                ? "Verificando acelerómetro"
-                : sensorDisponible
-                  ? "Acelerómetro disponible"
-                  : "Acelerómetro no disponible"}
-            </Text>
-
-            <Text style={styles.sensorDescription}>
-              {sensorDisponible
-                ? "Puedes iniciar una sesión de cardio."
-                : "Abre la aplicación en un teléfono compatible para utilizar esta función."}
-            </Text>
-          </View>
+          <Text style={styles.statusText}>
+            {estado === "activo"
+              ? "Entrenamiento activo"
+              : estado === "pausado"
+                ? "Entrenamiento pausado"
+                : "Sin entrenamiento activo"}
+          </Text>
         </View>
+      </View>
 
-        {estado === "detenido" && (
+      <View style={styles.statsGrid}>
+        {[
+          {
+            icon: "footsteps-outline" as const,
+            valor: String(pasos),
+            titulo: "Pasos",
+          },
+          {
+            icon: "navigate-outline" as const,
+            valor: `${(distancia / 1000).toFixed(2)} km`,
+            titulo: "Distancia",
+          },
+          {
+            icon: "location-outline" as const,
+            valor: `${Math.round(distancia)} m`,
+            titulo: "Metros recorridos",
+          },
+          {
+            icon: "speedometer-outline" as const,
+            valor: `${velocidad.toFixed(1)} km/h`,
+            titulo: "Velocidad promedio",
+          },
+        ].map((dato) => (
+          <View key={dato.titulo} style={styles.statCard}>
+            <Ionicons name={dato.icon} size={29} color="#A855F7" />
+
+            <Text style={styles.statValue}>{dato.valor}</Text>
+
+            <Text style={styles.statLabel}>{dato.titulo}</Text>
+          </View>
+        ))}
+      </View>
+
+      <View style={styles.gpsCard}>
+        <Ionicons name="location" size={24} color="#A855F7" />
+
+        <Text style={styles.gpsTitle}>Estado del GPS</Text>
+
+        <Text
+          style={[
+            styles.gpsStatus,
+            gps === "Activo" && {
+              color: "#4ADE80",
+            },
+          ]}
+        >
+          {gps}
+        </Text>
+      </View>
+
+      {estado === "detenido" ? (
+        <TouchableOpacity
+          style={[styles.primaryButton, iniciando && styles.disabled]}
+          onPress={() => void iniciarSesionCardio()}
+          disabled={iniciando}
+        >
+          {iniciando ? (
+            <ActivityIndicator color="#FFFFFF" />
+          ) : (
+            <Ionicons name="play" size={23} color="#FFFFFF" />
+          )}
+
+          <Text style={styles.buttonText}>
+            {iniciando ? "Iniciando..." : "Iniciar entrenamiento"}
+          </Text>
+        </TouchableOpacity>
+      ) : (
+        <View style={styles.controls}>
           <TouchableOpacity
-            style={[styles.primaryButton, !sensorDisponible && styles.disabled]}
-            disabled={!sensorDisponible || verificando}
-            onPress={iniciar}
+            style={[styles.secondaryButton, guardando && styles.disabled]}
+            onPress={estado === "activo" ? pausarSesion : continuarSesion}
+            disabled={guardando}
           >
-            <Ionicons name="play" size={22} color="#FFFFFF" />
-            <Text style={styles.buttonText}>Iniciar cardio</Text>
-          </TouchableOpacity>
-        )}
-
-        {estado === "activo" && (
-          <View style={styles.buttonsRow}>
-            <TouchableOpacity style={styles.pauseButton} onPress={pausar}>
-              <Ionicons name="pause" size={21} color="#FFFFFF" />
-              <Text style={styles.buttonText}>Pausar</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.finishButton}
-              disabled={guardando}
-              onPress={finalizar}
-            >
-              <Ionicons name="stop" size={21} color="#FFFFFF" />
-              <Text style={styles.buttonText}>Finalizar</Text>
-            </TouchableOpacity>
-          </View>
-        )}
-
-        {estado === "pausado" && (
-          <View style={styles.buttonsRow}>
-            <TouchableOpacity
-              style={styles.primaryButtonSmall}
-              disabled={guardando}
-              onPress={continuar}
-            >
-              <Ionicons name="play" size={21} color="#FFFFFF" />
-              <Text style={styles.buttonText}>Continuar</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.finishButton}
-              disabled={guardando}
-              onPress={finalizar}
-            >
-              <Ionicons name="stop" size={21} color="#FFFFFF" />
-              <Text style={styles.buttonText}>Finalizar</Text>
-            </TouchableOpacity>
-          </View>
-        )}
-
-        <View style={styles.infoCard}>
-          <Text style={styles.infoTitle}>
             <Ionicons
-              name="information-circle-outline"
-              size={19}
+              name={estado === "activo" ? "pause" : "play"}
+              size={23}
               color="#A855F7"
-            />{" "}
-            ¿Cómo funciona?
-          </Text>
+            />
 
-          <Text style={styles.infoText}>
-            La aplicación analiza los cambios de aceleración del teléfono para
-            estimar los pasos durante una sesión de cardio.
-          </Text>
+            <Text style={styles.secondaryText}>
+              {estado === "activo" ? "Pausar" : "Continuar"}
+            </Text>
+          </TouchableOpacity>
 
-          <Text style={styles.infoText}>
-            Mantén el teléfono contigo mientras caminas. Los resultados son
-            aproximados y pueden variar según el dispositivo y la posición del
-            teléfono.
-          </Text>
+          <TouchableOpacity
+            style={[styles.finishButton, guardando && styles.disabled]}
+            onPress={() => void finalizarSesion()}
+            disabled={guardando}
+          >
+            {guardando ? (
+              <ActivityIndicator color="#FFFFFF" />
+            ) : (
+              <Ionicons name="stop" size={22} color="#FFFFFF" />
+            )}
 
-          <Text style={styles.infoText}>
-            La medición funciona mientras la pantalla de cardio permanece activa
-            y la aplicación está en primer plano.
+            <Text style={styles.buttonText}>
+              {guardando ? "Guardando..." : "Finalizar"}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {error !== "" && (
+        <View style={styles.errorCard}>
+          <Ionicons name="alert-circle-outline" size={24} color="#F87171" />
+
+          <Text style={styles.errorText}>{error}</Text>
+        </View>
+      )}
+
+      <View style={styles.summaryCard}>
+        <Text style={styles.sectionTitle}>Resumen de cardio</Text>
+
+        {[
+          ["Sesiones realizadas", String(sesiones.length)],
+          ["Pasos acumulados", String(pasosTotales)],
+          ["Distancia total", `${(distanciaTotal / 1000).toFixed(2)} km`],
+          ["Tiempo acumulado", formatearTiempo(tiempoTotal)],
+        ].map(([titulo, valor]) => (
+          <View key={titulo} style={styles.summaryRow}>
+            <Text style={styles.summaryLabel}>{titulo}</Text>
+
+            <Text style={styles.summaryValue}>{valor}</Text>
+          </View>
+        ))}
+      </View>
+
+      <View style={styles.sectionHeader}>
+        <Text style={styles.sectionTitle}>Historial de cardio</Text>
+
+        <TouchableOpacity
+          style={styles.refreshButton}
+          onPress={() => void cargarHistorial()}
+          disabled={cargando || guardando || eliminando !== null}
+        >
+          <Ionicons name="refresh-outline" size={24} color="#A855F7" />
+        </TouchableOpacity>
+      </View>
+
+      {cargando ? (
+        <View style={styles.emptyCard}>
+          <ActivityIndicator size="large" color="#A855F7" />
+
+          <Text style={styles.emptyText}>Cargando sesiones...</Text>
+        </View>
+      ) : sesiones.length === 0 ? (
+        <View style={styles.emptyCard}>
+          <Ionicons name="walk-outline" size={48} color="#A855F7" />
+
+          <Text style={styles.emptyTitle}>No hay sesiones registradas</Text>
+
+          <Text style={styles.emptyText}>
+            Tus entrenamientos guardados aparecerán aquí.
           </Text>
         </View>
-      </ScrollView>
-    </View>
+      ) : (
+        sesiones.map((sesion) => (
+          <View key={sesion.id} style={styles.historyCard}>
+            <View style={styles.historyHeader}>
+              <View style={styles.historyIcon}>
+                <Ionicons name="walk" size={27} color="#A855F7" />
+              </View>
+
+              <View style={styles.historyInfo}>
+                <Text style={styles.historyTitle}>Sesión de cardio</Text>
+
+                <Text style={styles.historyDate}>
+                  {new Date(sesion.fecha).toLocaleDateString("es-MX", {
+                    day: "numeric",
+                    month: "long",
+                    year: "numeric",
+                  })}
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.historyStats}>
+              {[
+                [String(sesion.pasos), "Pasos"],
+                [
+                  `${(sesion.distancia_metros / 1000).toFixed(2)} km`,
+                  "Distancia",
+                ],
+                [formatearTiempo(sesion.duracion_segundos), "Duración"],
+              ].map(([valor, titulo]) => (
+                <View key={titulo} style={styles.historyStat}>
+                  <Text style={styles.historyValue}>{valor}</Text>
+
+                  <Text style={styles.statLabel}>{titulo}</Text>
+                </View>
+              ))}
+            </View>
+
+            <TouchableOpacity
+              style={styles.deleteButton}
+              onPress={() => confirmarEliminar(sesion.id)}
+              disabled={eliminando !== null || guardando}
+            >
+              {eliminando === sesion.id ? (
+                <ActivityIndicator color="#F87171" />
+              ) : (
+                <Ionicons name="trash-outline" size={20} color="#F87171" />
+              )}
+
+              <Text style={styles.deleteText}>Eliminar sesión</Text>
+            </TouchableOpacity>
+          </View>
+        ))
+      )}
+
+      <View style={styles.syncInfo}>
+        <Ionicons name="cloud-outline" size={20} color="#A855F7" />
+
+        <Text style={styles.syncText}>Sesiones almacenadas en tu cuenta</Text>
+      </View>
+    </ScrollView>
   );
 }
 
@@ -401,21 +769,21 @@ const styles = StyleSheet.create({
   },
   content: {
     padding: 20,
-    paddingTop: 50,
-    paddingBottom: 50,
+    paddingTop: 55,
+    paddingBottom: 45,
     width: "100%",
-    maxWidth: 650,
+    maxWidth: 800,
     alignSelf: "center",
   },
   back: {
     flexDirection: "row",
     alignItems: "center",
-    marginBottom: 30,
+    gap: 10,
+    marginBottom: 25,
   },
   backText: {
     color: "#FFFFFF",
     fontSize: 16,
-    marginLeft: 10,
   },
   header: {
     alignItems: "center",
@@ -426,160 +794,294 @@ const styles = StyleSheet.create({
     fontSize: 28,
     fontWeight: "bold",
     marginTop: 15,
+    textAlign: "center",
   },
   subtitle: {
     color: "#A1A1AA",
     fontSize: 14,
-    textAlign: "center",
-    marginTop: 10,
-    lineHeight: 22,
+    marginTop: 8,
   },
-  counterCard: {
+  timerCard: {
     backgroundColor: "#1C1C29",
-    padding: 25,
     borderRadius: 20,
+    padding: 25,
     alignItems: "center",
     marginBottom: 20,
-  },
-  circle: {
-    width: 235,
-    height: 235,
-    borderRadius: 118,
-    borderWidth: 10,
+    borderWidth: 1,
     borderColor: "#7C3AED",
-    alignItems: "center",
-    justifyContent: "center",
   },
-  steps: {
+  timer: {
     color: "#FFFFFF",
     fontSize: 43,
     fontWeight: "bold",
-    marginTop: 12,
+    fontVariant: ["tabular-nums"],
+    marginTop: 15,
   },
-  stepsLabel: {
+  timerLabel: {
     color: "#A1A1AA",
-    fontSize: 14,
-    marginTop: 5,
+    fontSize: 13,
+    marginTop: 8,
   },
-  counterNote: {
-    color: "#71717A",
-    fontSize: 12,
-    textAlign: "center",
-    marginTop: 20,
-  },
-  statsRow: {
+  statusRow: {
     flexDirection: "row",
-    gap: 15,
-    marginBottom: 20,
+    alignItems: "center",
+    gap: 7,
+    marginTop: 18,
+  },
+  statusDot: {
+    width: 9,
+    height: 9,
+    borderRadius: 5,
+  },
+  statusText: {
+    color: "#A1A1AA",
+    fontSize: 12,
+  },
+  statsGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "space-between",
   },
   statCard: {
-    flex: 1,
+    width: "48%",
     backgroundColor: "#1C1C29",
-    borderRadius: 16,
-    padding: 20,
+    borderRadius: 18,
+    padding: 18,
     alignItems: "center",
+    marginBottom: 15,
   },
   statValue: {
     color: "#FFFFFF",
-    fontSize: 19,
+    fontSize: 23,
     fontWeight: "bold",
     marginTop: 12,
   },
   statLabel: {
     color: "#A1A1AA",
-    fontSize: 12,
+    fontSize: 11,
     marginTop: 6,
+    textAlign: "center",
   },
-  sensorCard: {
+  gpsCard: {
     backgroundColor: "#1C1C29",
-    padding: 18,
-    borderRadius: 15,
+    padding: 16,
+    borderRadius: 14,
     flexDirection: "row",
     alignItems: "center",
-    marginBottom: 25,
-    gap: 15,
+    gap: 9,
+    marginBottom: 20,
   },
-  sensorText: {
+  gpsTitle: {
+    color: "#FFFFFF",
+    fontSize: 13,
+    fontWeight: "600",
     flex: 1,
   },
-  sensorTitle: {
-    color: "#FFFFFF",
-    fontSize: 15,
-    fontWeight: "bold",
-  },
-  sensorDescription: {
+  gpsStatus: {
     color: "#A1A1AA",
     fontSize: 12,
-    marginTop: 5,
-    lineHeight: 19,
+    flexShrink: 1,
+    textAlign: "right",
   },
   primaryButton: {
     backgroundColor: "#7C3AED",
+    borderRadius: 14,
     padding: 18,
-    borderRadius: 12,
     flexDirection: "row",
-    justifyContent: "center",
     alignItems: "center",
+    justifyContent: "center",
     gap: 10,
-  },
-  primaryButtonSmall: {
-    flex: 1,
-    backgroundColor: "#7C3AED",
-    padding: 17,
-    borderRadius: 12,
-    flexDirection: "row",
-    justifyContent: "center",
-    alignItems: "center",
-    gap: 8,
-  },
-  disabled: {
-    opacity: 0.4,
-  },
-  buttonsRow: {
-    flexDirection: "row",
-    gap: 12,
-  },
-  pauseButton: {
-    flex: 1,
-    backgroundColor: "#353548",
-    padding: 17,
-    borderRadius: 12,
-    flexDirection: "row",
-    justifyContent: "center",
-    alignItems: "center",
-    gap: 8,
-  },
-  finishButton: {
-    flex: 1,
-    backgroundColor: "#B91C1C",
-    padding: 17,
-    borderRadius: 12,
-    flexDirection: "row",
-    justifyContent: "center",
-    alignItems: "center",
-    gap: 8,
+    marginBottom: 20,
   },
   buttonText: {
     color: "#FFFFFF",
     fontSize: 15,
     fontWeight: "bold",
   },
-  infoCard: {
-    backgroundColor: "#1C1C29",
-    padding: 22,
-    borderRadius: 16,
-    marginTop: 30,
+  controls: {
+    flexDirection: "row",
+    gap: 12,
+    marginBottom: 20,
   },
-  infoTitle: {
+  secondaryButton: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: "#A855F7",
+    borderRadius: 14,
+    padding: 16,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 7,
+  },
+  secondaryText: {
+    color: "#A855F7",
+    fontSize: 15,
+    fontWeight: "bold",
+  },
+  finishButton: {
+    flex: 1,
+    backgroundColor: "#7C3AED",
+    borderRadius: 14,
+    padding: 16,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 7,
+  },
+  disabled: {
+    opacity: 0.6,
+  },
+  errorCard: {
+    backgroundColor: "#3B1D26",
+    padding: 15,
+    borderRadius: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    marginBottom: 20,
+  },
+  errorText: {
+    color: "#F87171",
+    fontSize: 13,
+    flex: 1,
+  },
+  summaryCard: {
+    backgroundColor: "#1C1C29",
+    borderRadius: 18,
+    padding: 20,
+    marginBottom: 25,
+  },
+  sectionTitle: {
+    color: "#FFFFFF",
+    fontSize: 20,
+    fontWeight: "bold",
+    flexShrink: 1,
+  },
+  summaryRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: "#30303D",
+    paddingVertical: 15,
+  },
+  summaryLabel: {
+    color: "#A1A1AA",
+    fontSize: 13,
+    flex: 1,
+  },
+  summaryValue: {
+    color: "#A855F7",
+    fontSize: 16,
+    fontWeight: "bold",
+  },
+  sectionHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 20,
+  },
+  refreshButton: {
+    backgroundColor: "#1C1C29",
+    padding: 12,
+    borderRadius: 12,
+  },
+  emptyCard: {
+    backgroundColor: "#1C1C29",
+    borderRadius: 18,
+    padding: 30,
+    alignItems: "center",
+  },
+  emptyTitle: {
     color: "#FFFFFF",
     fontSize: 17,
     fontWeight: "bold",
-    marginBottom: 15,
+    marginTop: 15,
+    textAlign: "center",
   },
-  infoText: {
+  emptyText: {
     color: "#A1A1AA",
     fontSize: 13,
-    lineHeight: 21,
-    marginBottom: 12,
+    marginTop: 10,
+    textAlign: "center",
+  },
+  historyCard: {
+    backgroundColor: "#1C1C29",
+    borderRadius: 18,
+    padding: 18,
+    marginBottom: 16,
+  },
+  historyHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+  historyIcon: {
+    width: 50,
+    height: 50,
+    borderRadius: 14,
+    backgroundColor: "#302044",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  historyInfo: {
+    flex: 1,
+  },
+  historyTitle: {
+    color: "#FFFFFF",
+    fontSize: 17,
+    fontWeight: "bold",
+  },
+  historyDate: {
+    color: "#A1A1AA",
+    fontSize: 12,
+    marginTop: 6,
+  },
+  historyStats: {
+    flexDirection: "row",
+    gap: 8,
+    marginTop: 18,
+    marginBottom: 18,
+  },
+  historyStat: {
+    flex: 1,
+    backgroundColor: "#101018",
+    paddingVertical: 15,
+    paddingHorizontal: 4,
+    borderRadius: 12,
+    alignItems: "center",
+  },
+  historyValue: {
+    color: "#FFFFFF",
+    fontSize: 15,
+    fontWeight: "bold",
+  },
+  deleteButton: {
+    borderWidth: 1,
+    borderColor: "#F87171",
+    borderRadius: 12,
+    padding: 13,
+    flexDirection: "row",
+    justifyContent: "center",
+    alignItems: "center",
+    gap: 8,
+  },
+  deleteText: {
+    color: "#F87171",
+    fontSize: 14,
+    fontWeight: "bold",
+  },
+  syncInfo: {
+    flexDirection: "row",
+    justifyContent: "center",
+    alignItems: "center",
+    gap: 8,
+    marginTop: 25,
+  },
+  syncText: {
+    color: "#A1A1AA",
+    fontSize: 12,
   },
 });

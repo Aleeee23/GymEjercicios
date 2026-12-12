@@ -1,15 +1,21 @@
-import React, {
-    createContext,
-    useCallback,
-    useContext,
-    useEffect,
-    useState,
-} from "react";
 import {
-    iniciarSesion as loginAPI,
-    obtenerPerfil,
-    Usuario,
+  createContext,
+  ReactNode,
+  useContext,
+  useEffect,
+  useState,
+} from "react";
+
+import {
+  DatosPerfil,
+  editarPerfil,
+  eliminarFotoPerfil,
+  guardarFotoPerfil,
+  iniciarSesion,
+  obtenerPerfil,
+  Usuario,
 } from "../services/api";
+
 import { eliminarToken, guardarToken, obtenerToken } from "../services/sesion";
 
 type AuthContextType = {
@@ -19,19 +25,22 @@ type AuthContextType = {
   login: (correo: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   actualizarPerfil: () => Promise<void>;
+  guardarPerfil: (datos: DatosPerfil) => Promise<void>;
+  guardarFoto: (foto: string) => Promise<void>;
+  eliminarFoto: () => Promise<void>;
 };
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-export function AuthProvider({ children }: { children: React.ReactNode }) {
+export function AuthProvider({ children }: { children: ReactNode }) {
   const [usuario, setUsuario] = useState<Usuario | null>(null);
+
   const [token, setToken] = useState<string | null>(null);
+
   const [cargando, setCargando] = useState(true);
 
   useEffect(() => {
-    let activo = true;
-
-    async function restaurarSesion() {
+    async function cargarSesion() {
       try {
         const tokenGuardado = await obtenerToken();
 
@@ -39,47 +48,75 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         const respuesta = await obtenerPerfil(tokenGuardado);
 
-        if (activo) {
-          setToken(tokenGuardado);
-          setUsuario(respuesta.usuario);
-        }
+        setToken(tokenGuardado);
+        setUsuario(respuesta.usuario);
       } catch {
-        await eliminarToken().catch(() => {});
+        setToken(null);
+        setUsuario(null);
+        await eliminarToken();
       } finally {
-        if (activo) setCargando(false);
+        setCargando(false);
       }
     }
 
-    restaurarSesion();
-
-    return () => {
-      activo = false;
-    };
+    void cargarSesion();
   }, []);
 
-  const login = useCallback(async (correo: string, password: string) => {
-    const respuesta = await loginAPI(correo, password);
+  async function login(correo: string, password: string) {
+    const respuesta = await iniciarSesion(correo, password);
 
     await guardarToken(respuesta.token);
 
     setToken(respuesta.token);
     setUsuario(respuesta.usuario);
-  }, []);
+  }
 
-  const logout = useCallback(async () => {
+  async function logout() {
     await eliminarToken();
+
     setToken(null);
     setUsuario(null);
-  }, []);
+  }
 
-  const actualizarPerfil = useCallback(async () => {
+  async function actualizarPerfil() {
     if (!token) {
       throw new Error("No hay una sesión activa.");
     }
 
     const respuesta = await obtenerPerfil(token);
+
     setUsuario(respuesta.usuario);
-  }, [token]);
+  }
+
+  async function guardarPerfil(datos: DatosPerfil) {
+    if (!token) {
+      throw new Error("No hay una sesión activa.");
+    }
+
+    const respuesta = await editarPerfil(token, datos);
+
+    setUsuario(respuesta.usuario);
+  }
+
+  async function guardarFoto(foto: string) {
+    if (!token) {
+      throw new Error("No hay una sesión activa.");
+    }
+
+    const respuesta = await guardarFotoPerfil(token, foto);
+
+    setUsuario(respuesta.usuario);
+  }
+
+  async function eliminarFoto() {
+    if (!token) {
+      throw new Error("No hay una sesión activa.");
+    }
+
+    const respuesta = await eliminarFotoPerfil(token);
+
+    setUsuario(respuesta.usuario);
+  }
 
   return (
     <AuthContext.Provider
@@ -90,6 +127,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         login,
         logout,
         actualizarPerfil,
+        guardarPerfil,
+        guardarFoto,
+        eliminarFoto,
       }}
     >
       {children}
